@@ -2,6 +2,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import sync_playwright
 
@@ -12,6 +13,7 @@ FX_MORNING_PATH = BASE_DIR / "fx_morning.json"
 
 SEKAI_KABUKA_URL = "https://sekai-kabuka.com/"
 RAKUTEN_VTI_URL = "https://finance.yahoo.co.jp/quote/9I312179"
+JST = ZoneInfo("Asia/Tokyo")
 
 
 def load_existing_data() -> dict:
@@ -42,7 +44,7 @@ def get_previous_value(existing: dict, label: str, fallback: str = "取得待ち
 
 
 def parse_pct(value_str: str) -> float | None:
-    m = re.search(r"([+-]?\d+\.\d+)\s*%", value_str)
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", value_str)
     return float(m.group(1)) if m else None
 
 
@@ -91,34 +93,52 @@ def update_fx_morning_if_due(now: datetime, sekai: dict) -> dict:
     return payload
 
 
+def extract_near_label(compact: str, patterns: list[str], prefer_pct_and_num: bool = True) -> str:
+    for pat in patterns:
+        m = re.search(pat, compact, flags=re.IGNORECASE)
+        if not m:
+            continue
+        window = compact[m.end() : m.end() + 180]
+        pct_m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", window)
+        nums = re.findall(r"(?<![0-9.])([0-9]{2,3},[0-9]{3}(?:\.[0-9]+)?|[0-9]{3,}\.[0-9]+)(?![0-9.])", window)
+        if prefer_pct_and_num and pct_m and nums:
+            return f"{float(pct_m.group(1)):+.2f}%  {nums[0]}"
+        if pct_m:
+            return f"{float(pct_m.group(1)):+.2f}%"
+        if nums:
+            return nums[0]
+    return ""
+
+
 def parse_sekai_kabuka(text: str) -> dict:
     compact = re.sub(r"\s+", " ", text)
     results = {}
 
-    m_sp = re.search(
-        r"S&P\s*500\s+([+-]?\d+\.\d+)\s*%\s+[+-]?\d+\.\d+\s*%\s+([0-9,]+\.\d+)",
+    sp_val = extract_near_label(
         compact,
-        flags=re.IGNORECASE,
+        [r"S&P\s*500", r"S&P500", r"米国株\s*S&P"],
     )
-    if m_sp:
-        results["S&P500"] = f"{float(m_sp.group(1)):+.2f}%  {m_sp.group(2)}"
+    if sp_val:
+        results["S&P500"] = sp_val
 
-    m_fx = re.search(
-        r"ドル/?円(?:\s+USD/?JPY)?\s+([0-9,]+\.\d+)\s+[0-9,]+\.\d+\s+([+-]?\d+\.\d+)\s*%",
+    fx_val = extract_near_label(
         compact,
-        flags=re.IGNORECASE,
+        [r"ドル/?円(?:\s*\(?USD/?JPY\)?)?", r"USD/?JPY", r"為替\s*ドル円"],
     )
-    if m_fx:
-        results["ドル円"] = f"{float(m_fx.group(2)):+.2f}%  {m_fx.group(1)}"
+    if fx_val:
+        results["ドル円"] = fx_val
 
-    m_acwi = re.search(
-        r"(?:オルカン|ACWI|全世界株式)[^0-9+-]{0,40}([+-]?\d+\.\d+)\s*%\s*([0-9,]+\.\d+)",
+    acwi_val = extract_near_label(
         compact,
-        flags=re.IGNORECASE,
+        [r"オルカン", r"ACWI", r"MSCI\s*ACWI", r"全世界株式"],
     )
-    if m_acwi:
-        results["オルカン"] = f"{float(m_acwi.group(1)):+.2f}%  {m_acwi.group(2)}"
+    if acwi_val:
+        results["オルカン"] = acwi_val
 
+    # デバッグ用に取得できた/できなかった行をログに出す
+    print("SEKAI_DEBUG:", results)
+    if not results:
+        print("SEKAI_SAMPLE:", compact[:600])
     return results
 
 
@@ -126,9 +146,15 @@ def fetch_sekai_kabuka() -> dict:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(SEKAI_KABUKA_URL, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(4000)
+            page = browser.new_page(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                )
+            )
+            page.goto(SEKAI_KABUKA_URL, wait_until="networkidle", timeout=35000)
+            page.wait_for_timeout(5000)
             body_text = page.inner_text("body")
             browser.close()
         return parse_sekai_kabuka(body_text)
@@ -141,8 +167,14 @@ def fetch_rakuten_vti_base() -> tuple[str, int | None]:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(RAKUTEN_VTI_URL, wait_until="domcontentloaded", timeout=30000)
+            page = browser.new_page(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                )
+            )
+            page.goto(RAKUTEN_VTI_URL, wait_until="domcontentloaded", timeout=35000)
             page.wait_for_timeout(4000)
             body_text = page.inner_text("body")
             browser.close()
@@ -165,6 +197,8 @@ def fetch_rakuten_vti_base() -> tuple[str, int | None]:
 
 
 def apply_fx_to_index(raw_value: str, fx_pct: float | None, prefix: str = "予 ") -> str:
+    if not raw_value:
+        return ""
     if fx_pct is None:
         return raw_value
     base_pct = parse_pct(raw_value)
@@ -191,7 +225,7 @@ def build_rakuten_forecast(price_num: int | None, sp_raw: str, fx_pct: float | N
 
 
 def main() -> None:
-    now = datetime.now()
+    now = datetime.now(JST)
     today_str = now.strftime("%Y-%m-%d")
 
     existing = load_existing_data()
