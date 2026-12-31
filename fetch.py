@@ -1,7 +1,7 @@
 import json
 import re
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -11,33 +11,41 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_PATH = BASE_DIR / "data.json"
 MANUAL_PATH = BASE_DIR / "manual.json"
 FX_MORNING_PATH = BASE_DIR / "fx_morning.json"
+FX_PREV_PATH = BASE_DIR / "fx_prev.json"
 
 RAKUTEN_VTI_URL = "https://finance.yahoo.co.jp/quote/9I312179"
 SP500_YAHOO_URL = "https://finance.yahoo.co.jp/quote/%5EGSPC"
-ACWI_YAHOO_URL = "https://finance.yahoo.co.jp/quote/ACWI"
+ACWI_CANDIDATE_URLS = [
+    "https://finance.yahoo.co.jp/quote/03311187",
+    "https://finance.yahoo.co.jp/quote/2559.T",
+    "https://finance.yahoo.co.jp/quote/ACWI",
+]
 FX_API_URL = "https://open.er-api.com/v6/latest/USD"
 
 JST = ZoneInfo("Asia/Tokyo")
 
 
-def load_existing_data() -> dict:
-    if DATA_PATH.exists():
+def load_json_dict(path: Path) -> dict:
+    if path.exists():
         try:
-            return json.loads(DATA_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"updated_at": "", "items": []}
-
-
-def load_manual_map() -> dict:
-    if MANUAL_PATH.exists():
-        try:
-            data = json.loads(MANUAL_PATH.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items() if v}
+                return data
         except Exception:
             pass
     return {}
+
+
+def load_existing_data() -> dict:
+    data = load_json_dict(DATA_PATH)
+    if "items" not in data:
+        return {"updated_at": "", "items": []}
+    return data
+
+
+def load_manual_map() -> dict:
+    data = load_json_dict(MANUAL_PATH)
+    return {str(k): str(v) for k, v in data.items() if v}
 
 
 def get_previous_value(existing: dict, label: str, fallback: str = "") -> str:
@@ -54,49 +62,65 @@ def parse_pct(value_str: str) -> float | None:
 
 def parse_price_tail(value_str: str) -> str:
     m = re.search(r"%\s+([0-9][0-9,]*(?:\.[0-9]+)?)", value_str)
-    return m.group(1) if m else ""
+    if m:
+        return m.group(1)
+    m_num = re.search(r"([0-9][0-9,]*(?:\.[0-9]+)?)", value_str)
+    return m_num.group(1) if m_num else ""
 
 
-def load_fx_morning() -> dict:
-    if FX_MORNING_PATH.exists():
+def fetch_json(url: str, timeout: int = 20) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_frankfurter_prev_rate(today_str: str) -> float | None:
+    # 直近数日の中で、今日より前の営業日レートを取得
+    for days_back in range(1, 6):
+        d = (datetime.strptime(today_str, "%Y-%m-%d") - timedelta(days=days_back)).strftime("%Y-%m-%d")
         try:
-            data = json.loads(FX_MORNING_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
+            payload = fetch_json(f"https://api.frankfurter.app/{d}?from=USD&to=JPY", timeout=10)
+            rate = (payload.get("rates") or {}).get("JPY")
+            if rate is not None:
+                return float(rate)
         except Exception:
-            pass
-    return {}
+            continue
+    return None
 
 
-def fetch_usd_jpy_api(existing: dict) -> tuple[str, float | None]:
+def fetch_usd_jpy_api(now: datetime) -> tuple[str, float | None]:
+    today_str = now.strftime("%Y-%m-%d")
     try:
-        req = urllib.request.Request(
-            FX_API_URL,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        rates = payload.get("rates") or {}
-        jpy = rates.get("JPY")
+        payload = fetch_json(FX_API_URL, timeout=20)
+        jpy = (payload.get("rates") or {}).get("JPY")
         if jpy is None:
             return "", None
         jpy_val = float(jpy)
 
-        # 前回保存されたドル円の数値があれば前日比を計算
-        prev_str = get_previous_value(existing, "ドル円", "")
-        prev_tail = parse_price_tail(prev_str).replace(",", "")
-        pct_str = ""
-        pct_float = None
-        if prev_tail:
-            try:
-                prev_val = float(prev_tail)
-                if prev_val > 0:
-                    pct_float = (jpy_val / prev_val - 1.0) * 100.0
-                    pct_str = f"{pct_float:+.2f}%  "
-            except ValueError:
-                pass
+        prev_data = load_json_dict(FX_PREV_PATH)
+        prev_rate = prev_data.get("rate")
+        prev_date = prev_data.get("date")
 
-        return f"{pct_str}{jpy_val:.2f}", pct_float
+        # 別日になっていたら前日レートを確定（なければ Frankfurter から補完）
+        if prev_date != today_str and prev_rate is not None:
+            prev_data = {"date": today_str, "prev_rate": float(prev_rate), "rate": jpy_val}
+            FX_PREV_PATH.write_text(json.dumps(prev_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        elif "prev_rate" not in prev_data:
+            fallback_prev = fetch_frankfurter_prev_rate(today_str)
+            prev_data = {"date": today_str, "prev_rate": fallback_prev, "rate": jpy_val}
+            FX_PREV_PATH.write_text(json.dumps(prev_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            prev_data["rate"] = jpy_val
+            FX_PREV_PATH.write_text(json.dumps(prev_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        base_rate = prev_data.get("prev_rate")
+        pct_float = None
+        pct_prefix = ""
+        if base_rate and float(base_rate) > 0:
+            pct_float = (jpy_val / float(base_rate) - 1.0) * 100.0
+            pct_prefix = f"{pct_float:+.2f}%  "
+
+        return f"{pct_prefix}{jpy_val:.2f}", pct_float
     except Exception as e:
         print(f"ドル円API: ERROR {e}")
         return "", None
@@ -104,7 +128,7 @@ def fetch_usd_jpy_api(existing: dict) -> tuple[str, float | None]:
 
 def update_fx_morning_if_due(now: datetime, fx_pct: float | None) -> dict:
     today_str = now.strftime("%Y-%m-%d")
-    saved = load_fx_morning()
+    saved = load_json_dict(FX_MORNING_PATH)
 
     if saved.get("date") == today_str and saved.get("pct") is not None:
         return saved
@@ -133,9 +157,9 @@ def fetch_yahoo_quote(page, url: str, label: str) -> tuple[str, int | None]:
         page.wait_for_timeout(4000)
         compact = re.sub(r"\s+", " ", page.inner_text("body"))
 
-        # 楽天VTI（投資信託）形式
+        # 投資信託（楽天VTI / オルカン投信）形式
         m_fund = re.search(
-            r"9I312179\s+.*?([0-9]{2,3},[0-9]{3})\s+前日比\s+[+-]?[0-9,]+\s*\(([+-]\d+\.\d+%)\)(?:\s+(\d{1,2}/\d{1,2}))?",
+            r"(?:9I312179|03311187)\s+.*?([0-9]{2,3},[0-9]{3})\s+前日比\s+[+-]?[0-9,]+\s*\(([+-]\d+\.\d+\%)\)(?:\s+(\d{1,2}/\d{1,2}))?",
             compact,
         )
         if m_fund:
@@ -148,7 +172,7 @@ def fetch_yahoo_quote(page, url: str, label: str) -> tuple[str, int | None]:
 
         # 指数・ETF形式
         m_idx = re.search(
-            r"([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+\.[0-9]+)\s+前日比\s+[+-]?[0-9,.]+\s*\(([+-]\d+\.\d+%)\)",
+            r"([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+\.[0-9]+)\s+前日比\s+[+-]?[0-9,.]+\s*\(([+-]\d+\.\d+\%)\)",
             compact,
         )
         if m_idx:
@@ -156,9 +180,9 @@ def fetch_yahoo_quote(page, url: str, label: str) -> tuple[str, int | None]:
             pct_str = m_idx.group(2)
             return f"{pct_str}  {price_str}", None
 
-        print(f"{label}: parse miss")
+        print(f"{label}: parse miss ({url})")
     except Exception as e:
-        print(f"{label}: ERROR {e}")
+        print(f"{label}: ERROR ({url}) {e}")
     return "", None
 
 
@@ -198,69 +222,3 @@ def main() -> None:
     manual = load_manual_map()
 
     rakuten_base = ""
-    rakuten_price = None
-    sp_raw = ""
-    acwi_raw = ""
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            )
-        )
-        rakuten_base, rakuten_price = fetch_yahoo_quote(page, RAKUTEN_VTI_URL, "楽天VTI")
-        sp_raw, _ = fetch_yahoo_quote(page, SP500_YAHOO_URL, "S&P500")
-        acwi_raw, _ = fetch_yahoo_quote(page, ACWI_YAHOO_URL, "オルカン")
-        browser.close()
-
-    fx_api_str, fx_api_pct = fetch_usd_jpy_api(existing)
-    fx_morning = update_fx_morning_if_due(now, fx_api_pct)
-
-    fx_latest_str = fx_api_str or manual.get("ドル円") or get_previous_value(existing, "ドル円", "")
-    fx_latest_pct = fx_api_pct if fx_api_pct is not None else parse_pct(fx_latest_str)
-
-    if fx_morning.get("date") == today_str and fx_morning.get("pct") is not None:
-        fx_pct_for_calc = float(fx_morning["pct"])
-        tail = parse_price_tail(fx_latest_str) or fx_latest_str
-        fx_display = f"固 {fx_pct_for_calc:+.2f}%  {tail}".strip()
-    else:
-        fx_pct_for_calc = fx_latest_pct
-        fx_display = fx_latest_str
-
-    sp_raw = sp_raw or manual.get("S&P500") or get_previous_value(existing, "S&P500", "")
-    acwi_raw = acwi_raw or manual.get("オルカン") or get_previous_value(existing, "オルカン", "")
-    rakuten_forecast = build_rakuten_forecast(rakuten_price, sp_raw, fx_pct_for_calc)
-
-    labels = ["オルカン", "楽天VTI", "S&P500", "ドル円"]
-    items = []
-
-    for label in labels:
-        if label == "楽天VTI":
-            value = (
-                rakuten_forecast
-                or rakuten_base
-                or manual.get(label)
-                or get_previous_value(existing, label, "手動入力待ち")
-            )
-        elif label == "オルカン":
-            value = apply_fx_to_index(acwi_raw, fx_pct_for_calc)
-        elif label == "S&P500":
-            value = apply_fx_to_index(sp_raw, fx_pct_for_calc)
-        else:
-            value = fx_display
-        items.append({"label": label, "value": value})
-        print(f"{label}: {value}")
-
-    payload = {
-        "updated_at": now.strftime("%Y-%m-%d %H:%M"),
-        "items": items,
-    }
-    DATA_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved: {DATA_PATH}")
-
-
-if __name__ == "__main__":
-    main()
