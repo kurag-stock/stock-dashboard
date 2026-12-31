@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import re
 import urllib.request
@@ -67,10 +69,62 @@ def parse_price_tail(value_str: str) -> str:
     return m_num.group(1) if m_num else ""
 
 
-def fetch_json(url: str, timeout: int = 20) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+def fetch_text(url: str, timeout: int = 20) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def fetch_json(url: str, timeout: int = 20) -> dict:
+    return json.loads(fetch_text(url, timeout=timeout))
+
+
+def fetch_acwi_usd() -> str:
+    # 1. Yahoo Finance chart API
+    chart_url = "https://query1.finance.yahoo.com/v8/finance/chart/ACWI?range=5d&interval=1d"
+    try:
+        payload = fetch_json(chart_url, timeout=20)
+        result = ((payload.get("chart") or {}).get("result") or [None])[0] or {}
+        meta = result.get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
+        if price is not None and prev_close:
+            price_f = float(price)
+            prev_f = float(prev_close)
+            if prev_f > 0:
+                pct = (price_f / prev_f - 1.0) * 100.0
+                return f"{pct:+.2f}%  {price_f:.2f} USD"
+    except Exception as e:
+        print(f"ACWI Yahoo API: ERROR {e}")
+
+    # 2. Stooq CSV fallback
+    stooq_url = "https://stooq.com/q/l/?s=acwi.us&f=sd2t2ohlcv&h&e=csv"
+    try:
+        csv_text = fetch_text(stooq_url, timeout=20)
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        if rows:
+            row = rows[0]
+            close_s = (row.get("Close") or "").strip()
+            open_s = (row.get("Open") or "").strip()
+            if close_s and close_s != "N/D":
+                close_f = float(close_s)
+                if open_s and open_s != "N/D" and float(open_s) > 0:
+                    pct = (close_f / float(open_s) - 1.0) * 100.0
+                    return f"{pct:+.2f}%  {close_f:.2f} USD"
+                return f"{close_f:.2f} USD"
+    except Exception as e:
+        print(f"ACWI Stooq: ERROR {e}")
+
+    return ""
 
 
 def fetch_frankfurter_prev_rate(today_str: str) -> float | None:
@@ -236,7 +290,7 @@ def main() -> None:
     rakuten_base = ""
     rakuten_price = None
     sp_raw = ""
-    acwi_raw = ""
+    acwi_raw = fetch_acwi_usd()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -249,11 +303,13 @@ def main() -> None:
         )
         rakuten_base, rakuten_price = fetch_yahoo_quote(page, RAKUTEN_VTI_URL, "楽天VTI", is_fund=True)
         sp_raw, _ = fetch_yahoo_quote(page, SP500_YAHOO_URL, "S&P500", is_fund=False)
-        for url in ACWI_CANDIDATE_URLS:
-            is_fund = "/quote/0331" in url
-            acwi_raw, _ = fetch_yahoo_quote(page, url, "オルカン", is_fund=is_fund)
-            if acwi_raw:
-                break
+        if not acwi_raw:
+            for url in ACWI_CANDIDATE_URLS:
+                acwi_raw, _ = fetch_yahoo_quote(page, url, "オルカン", is_fund=False)
+                if acwi_raw:
+                    if "USD" not in acwi_raw:
+                        acwi_raw = f"{acwi_raw} USD"
+                    break
         browser.close()
 
     fx_api_str, fx_api_pct = fetch_usd_jpy_api(now)
@@ -271,7 +327,10 @@ def main() -> None:
         fx_display = fx_latest_str
 
     sp_raw = sp_raw or manual.get("S&P500") or get_previous_value(existing, "S&P500", "")
-    acwi_raw = acwi_raw or manual.get("オルカン") or get_previous_value(existing, "オルカン", "")
+    prev_acwi = get_previous_value(existing, "オルカン", "")
+    if "USD" not in prev_acwi:
+        prev_acwi = ""
+    acwi_raw = acwi_raw or manual.get("オルカン") or prev_acwi or "取得待ち"
     rakuten_forecast = build_rakuten_forecast(rakuten_price, sp_raw, fx_pct_for_calc)
 
     labels = ["オルカン", "楽天VTI", "S&P500", "ドル円"]
@@ -286,7 +345,7 @@ def main() -> None:
                 or get_previous_value(existing, label, "手動入力待ち")
             )
         elif label == "オルカン":
-            value = apply_fx_to_index(acwi_raw, fx_pct_for_calc)
+            value = acwi_raw
         elif label == "S&P500":
             value = apply_fx_to_index(sp_raw, fx_pct_for_calc)
         else:
