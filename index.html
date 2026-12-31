@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ストックダッシュボード</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --border: #334155;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .updated {
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .btns {
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #0f172a;
+      border-color: var(--accent);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+    .tile {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 14px;
+      min-height: 128px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .label {
+      font-size: 15px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .value {
+      font-size: 22px;
+      font-weight: 700;
+      line-height: 1.3;
+      word-break: break-word;
+      margin-top: 10px;
+    }
+    .status {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div class="updated" id="updatedAt">更新: 読み込み中...</div>
+    <div class="btns">
+      <button id="reloadBtn" type="button">再読込</button>
+      <button id="runBtn" class="primary" type="button">更新</button>
+    </div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+  <div class="status" id="status"></div>
+
+  <script>
+    // 自分のリポジトリに合わせて書き換える（例: "kurag-stock/stock-dashboard"）
+    const REPO = "YOUR_USER/YOUR_REPO";
+    const WORKFLOW_FILE = "update.yml";
+    const STORAGE_KEY = "gh_pat_stock_dashboard";
+
+    const gridEl = document.getElementById("grid");
+    const updatedEl = document.getElementById("updatedAt");
+    const statusEl = document.getElementById("status");
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    async function loadData() {
+      try {
+        const res = await fetch(`./data.json?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        updatedEl.textContent = `更新: ${data.updated_at || "-"}`;
+
+        const items = Array.isArray(data.items) ? data.items : [];
+        gridEl.innerHTML = "";
+        items.forEach((item) => {
+          const div = document.createElement("div");
+          div.className = "tile";
+          div.innerHTML = `
+            <div class="label">${item.label ?? ""}</div>
+            <div class="value">${item.value ?? ""}</div>
+          `;
+          gridEl.appendChild(div);
+        });
+      } catch (e) {
+        setStatus(`データ読込エラー: ${e.message}`);
+      }
+    }
+
+    async function triggerWorkflow() {
+      if (REPO.startsWith("YOUR_")) {
+        alert("index.html の REPO を自分の ユーザー名/リポジトリ名 に書き換えてください。");
+        return;
+      }
+      let pat = localStorage.getItem(STORAGE_KEY) || "";
+      if (!pat) {
+        pat = prompt("GitHub Fine-grained PAT（Actions: Read and write）を入力してください:");
+        if (!pat) return;
+        localStorage.setItem(STORAGE_KEY, pat.trim());
+      }
+
+      setStatus("GitHub Actions に更新リクエスト送信中...");
+      try {
+        const res = await fetch(
+          `https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${pat.trim()}`,
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ ref: "main" }),
+          }
+        );
+
+        if (res.status === 401 || res.status === 403) {
+          localStorage.removeItem(STORAGE_KEY);
+          throw new Error(`認証エラー (${res.status})。トークンを再入力してください。`);
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        setStatus("更新開始（約1分後に自動で再読込します）...");
+        setTimeout(async () => {
+          await loadData();
+          setStatus("最新データを再読込しました（反映が遅い場合は「再読込」を押してください）");
+        }, 65000);
+      } catch (e) {
+        setStatus(`更新エラー: ${e.message}`);
+      }
+    }
+
+    document.getElementById("reloadBtn").addEventListener("click", async () => {
+      setStatus("再読込中...");
+      await loadData();
+      setStatus("再読込完了");
+    });
+
+    document.getElementById("runBtn").addEventListener("click", triggerWorkflow);
+
+    loadData();
+  </script>
+</body>
+</html>
