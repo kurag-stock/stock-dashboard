@@ -1,5 +1,6 @@
 import json
 import re
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -11,8 +12,11 @@ DATA_PATH = BASE_DIR / "data.json"
 MANUAL_PATH = BASE_DIR / "manual.json"
 FX_MORNING_PATH = BASE_DIR / "fx_morning.json"
 
-SEKAI_KABUKA_URL = "https://sekai-kabuka.com/"
 RAKUTEN_VTI_URL = "https://finance.yahoo.co.jp/quote/9I312179"
+SP500_YAHOO_URL = "https://finance.yahoo.co.jp/quote/%5EGSPC"
+ACWI_YAHOO_URL = "https://finance.yahoo.co.jp/quote/ACWI"
+FX_API_URL = "https://open.er-api.com/v6/latest/USD"
+
 JST = ZoneInfo("Asia/Tokyo")
 
 
@@ -36,7 +40,7 @@ def load_manual_map() -> dict:
     return {}
 
 
-def get_previous_value(existing: dict, label: str, fallback: str = "取得待ち") -> str:
+def get_previous_value(existing: dict, label: str, fallback: str = "") -> str:
     for item in existing.get("items", []):
         if item.get("label") == label and item.get("value") not in ("", "手動入力待ち", "取得待ち"):
             return str(item["value"])
@@ -64,7 +68,41 @@ def load_fx_morning() -> dict:
     return {}
 
 
-def update_fx_morning_if_due(now: datetime, sekai: dict) -> dict:
+def fetch_usd_jpy_api(existing: dict) -> tuple[str, float | None]:
+    try:
+        req = urllib.request.Request(
+            FX_API_URL,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        rates = payload.get("rates") or {}
+        jpy = rates.get("JPY")
+        if jpy is None:
+            return "", None
+        jpy_val = float(jpy)
+
+        # 前回保存されたドル円の数値があれば前日比を計算
+        prev_str = get_previous_value(existing, "ドル円", "")
+        prev_tail = parse_price_tail(prev_str).replace(",", "")
+        pct_str = ""
+        pct_float = None
+        if prev_tail:
+            try:
+                prev_val = float(prev_tail)
+                if prev_val > 0:
+                    pct_float = (jpy_val / prev_val - 1.0) * 100.0
+                    pct_str = f"{pct_float:+.2f}%  "
+            except ValueError:
+                pass
+
+        return f"{pct_str}{jpy_val:.2f}", pct_float
+    except Exception as e:
+        print(f"ドル円API: ERROR {e}")
+        return "", None
+
+
+def update_fx_morning_if_due(now: datetime, fx_pct: float | None) -> dict:
     today_str = now.strftime("%Y-%m-%d")
     saved = load_fx_morning()
 
@@ -72,11 +110,7 @@ def update_fx_morning_if_due(now: datetime, sekai: dict) -> dict:
         return saved
 
     after_1005 = (now.hour > 10) or (now.hour == 10 and now.minute >= 5)
-    if not after_1005:
-        return saved
-
-    fx_pct = parse_pct(sekai.get("ドル円", ""))
-    if fx_pct is None:
+    if not after_1005 or fx_pct is None:
         return saved
 
     payload = {
@@ -93,105 +127,38 @@ def update_fx_morning_if_due(now: datetime, sekai: dict) -> dict:
     return payload
 
 
-def extract_near_label(compact: str, patterns: list[str], prefer_pct_and_num: bool = True) -> str:
-    for pat in patterns:
-        m = re.search(pat, compact, flags=re.IGNORECASE)
-        if not m:
-            continue
-        window = compact[m.end() : m.end() + 180]
-        pct_m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", window)
-        nums = re.findall(r"(?<![0-9.])([0-9]{2,3},[0-9]{3}(?:\.[0-9]+)?|[0-9]{3,}\.[0-9]+)(?![0-9.])", window)
-        if prefer_pct_and_num and pct_m and nums:
-            return f"{float(pct_m.group(1)):+.2f}%  {nums[0]}"
-        if pct_m:
-            return f"{float(pct_m.group(1)):+.2f}%"
-        if nums:
-            return nums[0]
-    return ""
-
-
-def parse_sekai_kabuka(text: str) -> dict:
-    compact = re.sub(r"\s+", " ", text)
-    results = {}
-
-    sp_val = extract_near_label(
-        compact,
-        [r"S&P\s*500", r"S&P500", r"米国株\s*S&P"],
-    )
-    if sp_val:
-        results["S&P500"] = sp_val
-
-    fx_val = extract_near_label(
-        compact,
-        [r"ドル/?円(?:\s*\(?USD/?JPY\)?)?", r"USD/?JPY", r"為替\s*ドル円"],
-    )
-    if fx_val:
-        results["ドル円"] = fx_val
-
-    acwi_val = extract_near_label(
-        compact,
-        [r"オルカン", r"ACWI", r"MSCI\s*ACWI", r"全世界株式"],
-    )
-    if acwi_val:
-        results["オルカン"] = acwi_val
-
-    print("SEKAI_DEBUG:", results)
-    if not results:
-        print("SEKAI_SAMPLE:", compact[:600])
-    return results
-
-
-def fetch_sekai_kabuka() -> dict:
+def fetch_yahoo_quote(page, url: str, label: str) -> tuple[str, int | None]:
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            )
-            page.goto(SEKAI_KABUKA_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(8000)
-            body_text = page.inner_text("body")
-            browser.close()
-        return parse_sekai_kabuka(body_text)
-    except Exception as e:
-        print(f"世界株価: ERROR {e}")
-        return {}
+        page.goto(url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(4000)
+        compact = re.sub(r"\s+", " ", page.inner_text("body"))
 
-
-def fetch_rakuten_vti_base() -> tuple[str, int | None]:
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/124.0.0.0 Safari/537.36"
-                )
-            )
-            page.goto(RAKUTEN_VTI_URL, wait_until="domcontentloaded", timeout=35000)
-            page.wait_for_timeout(4000)
-            body_text = page.inner_text("body")
-            browser.close()
-
-        compact = re.sub(r"\s+", " ", body_text)
-        m = re.search(
+        # 楽天VTI（投資信託）形式
+        m_fund = re.search(
             r"9I312179\s+.*?([0-9]{2,3},[0-9]{3})\s+前日比\s+[+-]?[0-9,]+\s*\(([+-]\d+\.\d+%)\)(?:\s+(\d{1,2}/\d{1,2}))?",
             compact,
         )
-        if m:
-            price_str = m.group(1)
-            pct_str = m.group(2)
-            date_str = m.group(3) or ""
+        if m_fund:
+            price_str = m_fund.group(1)
+            pct_str = m_fund.group(2)
+            date_str = m_fund.group(3) or ""
             price_num = int(price_str.replace(",", ""))
-            base_display = f"{pct_str}  {price_str}" + (f" ({date_str})" if date_str else "")
-            return base_display, price_num
+            disp = f"{pct_str}  {price_str}" + (f" ({date_str})" if date_str else "")
+            return disp, price_num
+
+        # 指数・ETF形式
+        m_idx = re.search(
+            r"([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+\.[0-9]+)\s+前日比\s+[+-]?[0-9,.]+\s*\(([+-]\d+\.\d+%)\)",
+            compact,
+        )
+        if m_idx:
+            price_str = m_idx.group(1)
+            pct_str = m_idx.group(2)
+            return f"{pct_str}  {price_str}", None
+
+        print(f"{label}: parse miss")
     except Exception as e:
-        print(f"楽天VTI: ERROR {e}")
+        print(f"{label}: ERROR {e}")
     return "", None
 
 
@@ -229,22 +196,42 @@ def main() -> None:
 
     existing = load_existing_data()
     manual = load_manual_map()
-    sekai = fetch_sekai_kabuka()
-    rakuten_base, rakuten_price = fetch_rakuten_vti_base()
 
-    fx_morning = update_fx_morning_if_due(now, sekai)
-    fx_latest_str = sekai.get("ドル円") or manual.get("ドル円") or get_previous_value(existing, "ドル円", "")
-    fx_latest_pct = parse_pct(fx_latest_str)
+    rakuten_base = ""
+    rakuten_price = None
+    sp_raw = ""
+    acwi_raw = ""
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        )
+        rakuten_base, rakuten_price = fetch_yahoo_quote(page, RAKUTEN_VTI_URL, "楽天VTI")
+        sp_raw, _ = fetch_yahoo_quote(page, SP500_YAHOO_URL, "S&P500")
+        acwi_raw, _ = fetch_yahoo_quote(page, ACWI_YAHOO_URL, "オルカン")
+        browser.close()
+
+    fx_api_str, fx_api_pct = fetch_usd_jpy_api(existing)
+    fx_morning = update_fx_morning_if_due(now, fx_api_pct)
+
+    fx_latest_str = fx_api_str or manual.get("ドル円") or get_previous_value(existing, "ドル円", "")
+    fx_latest_pct = fx_api_pct if fx_api_pct is not None else parse_pct(fx_latest_str)
 
     if fx_morning.get("date") == today_str and fx_morning.get("pct") is not None:
         fx_pct_for_calc = float(fx_morning["pct"])
-        fx_display = f"固 {fx_pct_for_calc:+.2f}%  {parse_price_tail(fx_latest_str)}".strip()
+        tail = parse_price_tail(fx_latest_str) or fx_latest_str
+        fx_display = f"固 {fx_pct_for_calc:+.2f}%  {tail}".strip()
     else:
         fx_pct_for_calc = fx_latest_pct
         fx_display = fx_latest_str
 
-    sp_raw = sekai.get("S&P500") or manual.get("S&P500") or get_previous_value(existing, "S&P500", "")
-    acwi_raw = sekai.get("オルカン") or manual.get("オルカン") or get_previous_value(existing, "オルカン", "")
+    sp_raw = sp_raw or manual.get("S&P500") or get_previous_value(existing, "S&P500", "")
+    acwi_raw = acwi_raw or manual.get("オルカン") or get_previous_value(existing, "オルカン", "")
     rakuten_forecast = build_rakuten_forecast(rakuten_price, sp_raw, fx_pct_for_calc)
 
     labels = ["オルカン", "楽天VTI", "S&P500", "ドル円"]
