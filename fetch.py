@@ -16,7 +16,6 @@ FX_PREV_PATH = BASE_DIR / "fx_prev.json"
 RAKUTEN_VTI_URL = "https://finance.yahoo.co.jp/quote/9I312179"
 SP500_YAHOO_URL = "https://finance.yahoo.co.jp/quote/%5EGSPC"
 ACWI_CANDIDATE_URLS = [
-    "https://finance.yahoo.co.jp/quote/03311187",
     "https://finance.yahoo.co.jp/quote/0331418A",
     "https://finance.yahoo.co.jp/quote/2559.T",
     "https://finance.yahoo.co.jp/quote/1557.T",
