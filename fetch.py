@@ -135,7 +135,6 @@ def parse_sekai_kabuka(text: str) -> dict:
     if acwi_val:
         results["オルカン"] = acwi_val
 
-    # デバッグ用に取得できた/できなかった行をログに出す
     print("SEKAI_DEBUG:", results)
     if not results:
         print("SEKAI_SAMPLE:", compact[:600])
@@ -153,8 +152,8 @@ def fetch_sekai_kabuka() -> dict:
                     "Chrome/124.0.0.0 Safari/537.36"
                 )
             )
-            page.goto(SEKAI_KABUKA_URL, wait_until="networkidle", timeout=35000)
-            page.wait_for_timeout(5000)
+            page.goto(SEKAI_KABUKA_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(8000)
             body_text = page.inner_text("body")
             browser.close()
         return parse_sekai_kabuka(body_text)
